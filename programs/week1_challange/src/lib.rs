@@ -33,7 +33,7 @@ pub mod week1_challange {
         ctx.accounts.init_mint(&ctx.bumps)
     }
     pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
-        ctx.accounts.deposit(amount)
+        handle_deposit(ctx, amount)
     }
 
     pub fn withdraw(ctx: Context<Withdraw>, amount: u64) -> Result<()> {

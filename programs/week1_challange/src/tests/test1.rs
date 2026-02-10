@@ -1,15 +1,15 @@
 use {
-    crate::state::{Vault, Whitelist},
-    crate::ID as PROGRAM_ID_PUBKEY,
-    anchor_lang::prelude::msg,
-    anchor_lang::AccountDeserialize,
-    anchor_lang::InstructionData,
+    crate::{
+        state::{Vault, Whitelist},
+        week1_challange, ID as PROGRAM_ID_PUBKEY,
+    },
+    anchor_lang::{prelude::msg, AccountDeserialize, InstructionData},
     litesvm::{
         types::{FailedTransactionMetadata, TransactionMetadata},
         LiteSVM,
     },
-    litesvm_token::{spl_token::ID as TOKEN_PROGRAM_ID, CreateAssociatedTokenAccount},
-    solana_address::Address,
+    litesvm_token::CreateAssociatedTokenAccount,
+    solana_address::{address, Address},
     solana_instruction::{account_meta::AccountMeta, Instruction},
     solana_keypair::Keypair,
     solana_message::Message,
@@ -20,8 +20,7 @@ use {
     spl_token_2022::{extension::StateWithExtensionsOwned, state::Mint},
     std::path::PathBuf,
 };
-
-// Use program ID from crate and convert for LiteSVM
+pub static TOKEN_PROGRAM_ID: Address = address!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 fn program_address() -> Address {
     Address::from(PROGRAM_ID_PUBKEY.to_bytes())
 }
@@ -40,6 +39,19 @@ fn setup() -> (LiteSVM, Keypair, Address) {
         .expect("Failed to add program");
 
     (svm, payer, program_id)
+}
+
+/// Convenience setup that also creates and funds a separate user and mint keypair.
+fn setup_with_user_and_mint() -> (LiteSVM, Keypair, Keypair, Keypair, Address) {
+    let (mut svm, payer, program_id) = setup();
+    let user = Keypair::new();
+    let mint_kp = Keypair::new();
+
+    // Fund the user so it can act as a payer/authority in tests that init the mint.
+    svm.airdrop(&user.pubkey(), 100 * LAMPORTS_PER_SOL)
+        .expect("Failed to airdrop SOL to user");
+
+    (svm, payer, user, mint_kp, program_id)
 }
 
 /// Add a user to the whitelist (creates whitelist PDA for that user).
@@ -122,8 +134,8 @@ fn setup_init_mint_token(
         AccountMeta::new(mint_kp.pubkey(), true),
         AccountMeta::new(extra_account_meta_list, false),
         AccountMeta::new(whitelist, false),
-        AccountMeta::new_readonly(solana_sdk_ids::system_program::ID, false),
-        AccountMeta::new_readonly(TOKEN_PROGRAM_ID, false),
+        AccountMeta::new(solana_sdk_ids::system_program::ID, false),
+        AccountMeta::new(TOKEN_PROGRAM_ID, false),
     ];
 
     let ix = Instruction {
@@ -143,10 +155,16 @@ fn setup_initialize_vault(
     svm: &mut LiteSVM,
     admin: &Keypair,
     mint: Address,
+    payer: &Keypair,
     program_id: &Address,
 ) -> (Address, TransactionMetadata) {
     let associated_token_program = spl_associated_token_account_interface::program::ID;
     let vault = Address::find_program_address(&[b"vault"], program_id).0;
+    CreateAssociatedTokenAccount::new(svm, &payer, &mint)
+        .token_program_id(&TOKEN_PROGRAM_ID)
+        .owner(&vault)
+        .send()
+        .expect("create vault ATA");
     let vault_ata = spl_associated_token_account_interface::address::get_associated_token_address_with_program_id(&vault, &mint, &TOKEN_PROGRAM_ID,);
 
     let accounts = vec![
@@ -218,17 +236,25 @@ fn setup_deposit(
     user_ata: Address,
     program_id: &Address,
 ) -> TransactionMetadata {
+    let owner = user.pubkey();
+    let extra_account_meta_list =
+        Address::find_program_address(&[b"extra-account-metas", mint.as_ref()], program_id).0;
+    let whitelist = Address::find_program_address(&[b"whitelist", owner.as_ref()], program_id).0;
     let accounts = vec![
-        AccountMeta::new(user.pubkey(), true),
-        AccountMeta::new(vault, false),
-        AccountMeta::new(vault_ata, false),
-        AccountMeta::new_readonly(mint, false),
-        AccountMeta::new(user_ata, false),
+        AccountMeta::new(user.pubkey(), true),         // user
+        AccountMeta::new(vault, false),                // vault
+        AccountMeta::new(vault_ata, false),            // vault_ata
+        AccountMeta::new(mint, false),                 // mint
+        AccountMeta::new(user_ata, false),             // user_ata
+        AccountMeta::new_readonly(*program_id, false), // transfer_hook_program
+        AccountMeta::new_readonly(owner, false),       // owner
+        AccountMeta::new_readonly(extra_account_meta_list, false), // extra_account_meta_list
+        AccountMeta::new_readonly(whitelist, false),   // whitelist
         AccountMeta::new_readonly(solana_sdk_ids::system_program::ID, false),
         AccountMeta::new_readonly(spl_associated_token_account_interface::program::ID, false),
+        // Token-2022 program id (your TOKEN_PROGRAM_ID is Token-2022 in this test)
         AccountMeta::new_readonly(TOKEN_PROGRAM_ID, false),
     ];
-
     let ix = Instruction {
         program_id: *program_id,
         accounts,
@@ -275,9 +301,7 @@ fn test_initialize_whitelist() {
 
 #[test]
 fn test_init_mint_token() {
-    let (mut svm, payer, program_id) = setup();
-    let user = Keypair::new();
-    let mint_kp = Keypair::new();
+    let (mut svm, payer, user, mint_kp, program_id) = setup_with_user_and_mint();
 
     setup_initialize_whitelist(&mut svm, &payer, &user.pubkey(), &program_id);
 
@@ -291,13 +315,11 @@ fn test_init_mint_token() {
 
 #[test]
 fn test_initialize_vault() {
-    let (mut svm, payer, program_id) = setup();
-    let user = Keypair::new();
-    let mint_kp = Keypair::new();
+    let (mut svm, payer, user, mint_kp, program_id) = setup_with_user_and_mint();
 
     setup_initialize_whitelist(&mut svm, &payer, &user.pubkey(), &program_id);
     let (mint, _) = setup_init_mint_token(&mut svm, &user, &mint_kp, &program_id);
-    let (vault, _tx) = setup_initialize_vault(&mut svm, &payer, mint, &program_id);
+    let (vault, _tx) = setup_initialize_vault(&mut svm, &payer, mint, &payer, &program_id);
 
     let vault_account = svm.get_account(&vault).expect("vault account should exist");
     let vault_data =
@@ -308,9 +330,7 @@ fn test_initialize_vault() {
 
 #[test]
 fn test_initialize_transfer_hook() {
-    let (mut svm, payer, program_id) = setup();
-    let user = Keypair::new();
-    let mint_kp = Keypair::new();
+    let (mut svm, payer, user, mint_kp, program_id) = setup_with_user_and_mint();
 
     setup_initialize_whitelist(&mut svm, &payer, &user.pubkey(), &program_id);
     let (mint, _) = setup_init_mint_token(&mut svm, &user, &mint_kp, &program_id);
@@ -323,19 +343,32 @@ fn test_initialize_transfer_hook() {
 
 #[test]
 fn test_deposit() {
-    let (mut svm, payer, program_id) = setup();
-    let user = Keypair::new();
-    let mint_kp = Keypair::new();
+    let (mut svm, payer, user, mint_kp, program_id) = setup_with_user_and_mint();
 
-    setup_initialize_whitelist(&mut svm, &payer, &user.pubkey(), &program_id);
+    //setup_initialize_whitelist(&mut svm, &payer, &user.pubkey(), &program_id);
+    //let (mint, _) = setup_init_mint_token(&mut svm, &user, &mint_kp, &program_id);
+    //setup_initialize_transfer_hook(&mut svm, &payer, mint, &program_id);
+    // let (vault, _) = setup_initialize_vault(&mut svm, &payer, mint, &payer, &program_id);
     let (mint, _) = setup_init_mint_token(&mut svm, &user, &mint_kp, &program_id);
+
     setup_initialize_transfer_hook(&mut svm, &payer, mint, &program_id);
-    let (vault, _) = setup_initialize_vault(&mut svm, &payer, mint, &program_id);
+
+    let (vault, _) = setup_initialize_vault(&mut svm, &payer, mint, &payer, &program_id);
+
+    // whitelist uses vault PDA in your accounts -> initialize after vault exists
+    setup_initialize_whitelist(&mut svm, &payer, &user.pubkey(), &program_id);
+    let user_ata1 = CreateAssociatedTokenAccount::new(&mut svm, &payer, &mint)
+        .token_program_id(&TOKEN_PROGRAM_ID)
+        .owner(&user.pubkey())
+        .send()
+        .expect("create user ATA");
+
     let user_ata = spl_associated_token_account_interface::address::get_associated_token_address_with_program_id(
         &user.pubkey(),
         &mint,
         &TOKEN_PROGRAM_ID,
     );
+    assert_eq!(user_ata, user_ata1);
     let vault_ata = spl_associated_token_account_interface::address::get_associated_token_address_with_program_id(
         &vault,
         &mint,
@@ -343,14 +376,9 @@ fn test_deposit() {
     );
 
     // Create user ATA (Token-2022) and mint tokens into it (mint authority = user from init_mint_token).
-    let user_owner_address = user.pubkey();
-    let _user_ata_address = CreateAssociatedTokenAccount::new(&mut svm, &payer, &mint)
-        .owner(&user_owner_address)
-        .send()
-        .expect("create user ATA");
 
     let mint_amount = 20 * LAMPORTS_PER_SOL;
-    let mint_to_ix = spl_token_interface::instruction::mint_to_checked(
+    let mint_to_ix = spl_token_2022_interface::instruction::mint_to_checked(
         &TOKEN_PROGRAM_ID,
         &mint,
         &user_ata,

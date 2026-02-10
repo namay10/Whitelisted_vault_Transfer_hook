@@ -4,7 +4,7 @@ use anchor_spl::{
     token_interface::{transfer_checked, Mint, TokenAccount, TokenInterface, TransferChecked},
 };
 
-use crate::state::Vault;
+use crate::state::{Vault, Whitelist};
 
 #[derive(Accounts)]
 pub struct Deposit<'info> {
@@ -29,24 +29,45 @@ pub struct Deposit<'info> {
         mut,
         associated_token::mint=mint,
         associated_token::authority=user,
+        associated_token::token_program=token_program,
     )]
     pub user_ata: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: transfer hook program id
+    pub transfer_hook_program: UncheckedAccount<'info>,
+    /// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: ExtraAccountMetaList Account,
+    #[account(
+        seeds = [b"extra-account-metas", mint.key().as_ref()], 
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    #[account(
+        seeds = [b"whitelist", owner.key().as_ref()],
+        bump
+    )]
+    pub whitelist: UncheckedAccount<'info>,
     pub system_program: Program<'info, System>,
     pub associated_token_program: Program<'info, AssociatedToken>,
     pub token_program: Interface<'info, TokenInterface>,
 }
 
-impl<'info> Deposit<'info> {
-    pub fn deposit(&mut self, amount: u64) -> Result<()> {
-        let tx = TransferChecked {
-            from: self.user_ata.to_account_info(),
-            mint: self.mint.to_account_info(),
-            to: self.vault_ata.to_account_info(),
-            authority: self.user.to_account_info(),
-        };
-        let ctx_a = CpiContext::new(self.token_program.to_account_info(), tx);
-        transfer_checked(ctx_a, amount, self.mint.decimals)
-    }
+pub fn handle_deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
+    let cpi_accounts = TransferChecked {
+        from: ctx.accounts.user_ata.to_account_info(),
+        mint: ctx.accounts.mint.to_account_info(),
+        to: ctx.accounts.vault_ata.to_account_info(),
+        authority: ctx.accounts.user.to_account_info(),
+    };
+    let remaining = vec![
+        ctx.accounts.transfer_hook_program.to_account_info(),
+        ctx.accounts.extra_account_meta_list.to_account_info(),
+        ctx.accounts.whitelist.to_account_info(),
+    ];
+    let cpi_ctx = CpiContext::new(ctx.accounts.token_program.to_account_info(), cpi_accounts)
+        .with_remaining_accounts(remaining);
+
+    transfer_checked(cpi_ctx, amount, ctx.accounts.mint.decimals)
 }
 
 #[derive(Accounts)]

@@ -45,7 +45,6 @@ impl<'info> InitializeExtraAccountMetaList<'info> {
                     bytes: b"whitelist".to_vec(),
                 },
                 Seed::AccountKey { index: 3 },
-                Seed::AccountKey { index: 4 },
             ],
             false, // is_signer
             false, // is_writable
